@@ -21,20 +21,20 @@ class QueryDouyin(QueryTask):
         self.sec_uid_list = config.get("sec_uid_list", [])
         self.douyin_id_list = config.get("douyin_id_list", [])
         self.ttwid = None
+        self.living_status_dict = {}  # 仅旧版 query_live_status_v2 使用
 
     def query(self):
         if not self.enable:
             return
         try:
-            self.init_ttwid()
-            current_time = time.strftime("%H:%M", time.localtime(time.time()))
-            if self.begin_time <= current_time <= self.end_time:
+            if self.begin_query():
+                self.init_ttwid()
                 my_proxy.current_proxy_ip = my_proxy.get_proxy(proxy_check_url="https://www.iesdouyin.com/web/api/v2/aweme/post")
                 if self.enable_dynamic_check:
                     for i in range(len(self.username_list)):
                         self.query_dynamic(self.username_list[i], self.sec_uid_list[i])
                 if self.enable_living_check:
-                    for douyin_id in self.douyin_id_list:
+                    for douyin_id in dict.fromkeys(map(str, self.douyin_id_list)):
                         self.query_live_status_v3(douyin_id)
         except Exception as e:
             log.error(f"【抖音-查询任务-{self.name}】出错：{e}", exc_info=True)
@@ -216,52 +216,40 @@ class QueryDouyin(QueryTask):
                     log.error(f"【抖音-查询直播状态-{self.name}】已经重试获取了ttwid【{user_account}】，但依然失败")
                     return
                 self.init_ttwid(get_from_cache=False)
-                log.info(f"【抖音-查询直播状态-{self.name}】重新获取到了ttwid：{self.ttwid}")
                 log.info(f"【抖音-查询直播状态-{self.name}】重试获取【{user_account}】的动态")
                 self.query_live_status_v3(user_account, is_retry_by_ttwid=True)
                 return
 
-            result = json.loads(str(response.content, "utf-8"))
-            if result["status_code"] != 0:
-                log.error(f"【抖音-查询直播状态-{self.name}】请求返回数据code错误：{result['status_code']}，user_account：{user_account}")
-            else:
-                data = result["data"]
-                if data is None:
-                    log.error(f"【抖音-查询直播状态-{self.name}】请求返回数据为空，user_account：{user_account}")
-                    return
-                room_datas = data.get('data')
-                if room_datas is None or len(room_datas) == 0:
-                    log.error(f"【抖音-查询直播状态-{self.name}】【{user_account}】疑似未开通直播间，跳过本次检测")
-                    return
-                try:
-                    room_data = room_datas[0]
-                    room_status = data.get('room_status')
-                    nickname = data.get('user').get('nickname')
-                except AttributeError:
-                    log.error(f"【抖音-查询直播状态-{self.name}】dict取值错误，user_account：{user_account}")
-                    return
+            try:
+                result = json.loads(response.content)
+            except ValueError:
+                log.error(f"【抖音-查询直播状态-{self.name}】响应解析失败，user_account：{user_account}")
+                return
+            if not isinstance(result, dict) or result.get("status_code") != 0:
+                log.error(f"【抖音-查询直播状态-{self.name}】请求状态异常，user_account：{user_account}")
+                return
+            data = result.get("data")
+            rooms = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(rooms, list) or not rooms or not isinstance(rooms[0], dict) or not rooms[0]:
+                log.error(f"【抖音-查询直播状态-{self.name}】直播间数据为空，user_account：{user_account}")
+                return
 
-                avatar_url = None
-                try:
-                    avatar_url = data.get('user').get('avatar_thumb').get('url_list')[0]
-                except Exception:
-                    log.error(f"【抖音-查询直播状态-{self.name}】头像获取发生错误，user_account：{user_account}")
+            status = data.get("room_status")
+            if type(status) is not int or status not in (0, 2):
+                return
+            room = rooms[0]
+            user = data.get("user") or {}
+            if not isinstance(user, dict):
+                return
+            url = f"https://live.douyin.com/{user_account}"
+            self.handle_live_status(user_account, status == 0, "抖音", user.get("nickname"), url,
+                                    room.get("title"), self._image_url(room.get("cover")),
+                                    self._image_url(user.get("avatar_thumb")))
 
-                if self.living_status_dict.get(user_account, None) is None:
-                    self.living_status_dict[user_account] = room_status
-                    log.info(f"【抖音-查询直播状态-{self.name}】【{nickname}】初始化")
-                    return
-
-                if self.living_status_dict.get(user_account, None) != room_status:
-                    self.living_status_dict[user_account] = room_status
-
-                    if room_status == 0:
-                        room_title = room_data["title"]
-                        room_cover_url = room_data["cover"]["url_list"][0]
-                        jump_url = f'https://live.douyin.com/{user_account}'
-
-                        log.info(f"【抖音-查询直播状态-{self.name}】【{nickname}】开播了，准备推送：{room_title}")
-                        self.push_for_douyin_live(nickname, jump_url, room_title, room_cover_url, avatar_url=avatar_url)
+    @staticmethod
+    def _image_url(image):
+        urls = image.get("url_list") if isinstance(image, dict) else None
+        return urls[0] if isinstance(urls, list) and urls else None
 
     @staticmethod
     def get_headers():

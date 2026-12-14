@@ -1,5 +1,5 @@
 import json
-import time
+import re
 
 from bs4 import BeautifulSoup
 
@@ -18,11 +18,10 @@ class QueryHuya(QueryTask):
         if not self.enable:
             return
         try:
-            current_time = time.strftime("%H:%M", time.localtime(time.time()))
-            if self.begin_time <= current_time <= self.end_time:
+            if self.begin_query():
                 my_proxy.current_proxy_ip = my_proxy.get_proxy(proxy_check_url="https://www.huya.com")
                 if self.enable_living_check:
-                    for room_id in self.room_id_list:
+                    for room_id in dict.fromkeys(map(str, self.room_id_list)):
                         self.query_live_status(room_id)
         except Exception as e:
             log.error(f"【虎牙-查询任务-{self.name}】出错：{e}", exc_info=True)
@@ -36,64 +35,45 @@ class QueryHuya(QueryTask):
             if len(response.text) == 0:
                 log.error(f"【虎牙-查询直播状态-{self.name}】请求返回数据为空，room_id：{room_id}")
                 return
-            html_text = response.text
-            soup = BeautifulSoup(html_text, "html.parser")
-            scripts = soup.findAll("script")
-            result = None
+            soup = BeautifulSoup(response.text, "html.parser")
+            scripts = [s.string for s in soup.find_all("script") if s.string]
+            live = None
+            if self.enable_live_end_notify:
+                # 即使页面仍有视频流，回放也算作下播。
+                for script in scripts:
+                    match = re.search(r"\bTT_ROOM_DATA\s*=\s*", script)
+                    if match:
+                        try:
+                            room, _ = json.JSONDecoder().raw_decode(script[match.end():])
+                        except ValueError:
+                            return
+                        if not isinstance(room, dict) or room.get("state") not in ("ON", "OFF", "REPLAY"):
+                            return
+                        live = room["state"] == "ON"
+                        break
+                if live is None:
+                    log.warning(f"【虎牙-查询直播状态-{self.name}】缺少房间状态，room_id：{room_id}")
+                    return
+
+            info = {}
             for script in scripts:
-                if script.string is not None and "stream: " in script.string:
-                    try:
-                        result = json.loads(script.string.split('stream: ')[1].split('};')[0].replace("undefined", "null"))
-                    except TypeError:
-                        log.error(f"【虎牙-查询直播状态-{self.name}】json解析错误，room_id：{room_id}")
-                        return None
+                if "stream: " not in script:
+                    continue
+                try:
+                    raw = script.split("stream: ", 1)[1].split("};", 1)[0]
+                    data = json.loads(raw.replace("undefined", "null"))["data"][0]
+                    if isinstance(data.get("gameLiveInfo"), dict):
+                        info = data["gameLiveInfo"]
+                    streams = data.get("gameStreamInfoList")
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                    log.error(f"【虎牙-查询直播状态-{self.name}】直播流解析失败，room_id：{room_id}")
                     break
-
-            if result is None:
-                log.error(f"【虎牙-查询直播状态-{self.name}】请求返回数据为空，room_id：{room_id}")
+                if live is None and isinstance(streams, list):
+                    live = bool(streams)
+                break
+            if live is None:
                 return
-
-            try:
-                game_stream_info_list = result.get('data')[0].get('gameStreamInfoList')
-                game_live_info = result.get('data')[0].get('gameLiveInfo')
-                username = game_live_info.get('nick')
-            except AttributeError:
-                log.error(f"【虎牙-查询直播状态-{self.name}】dict取值错误，room_id：{room_id}")
-                return
-
-            avatar_url = None
-            try:
-                avatar_url = game_live_info.get('avatar180')
-            except Exception:
-                log.error(f"【虎牙-查询直播状态-{self.name}】头像获取发生错误，room_id：{room_id}")
-
-            live_status = len(game_stream_info_list) > 0
-
-            if self.living_status_dict.get(room_id, None) is None:
-                self.living_status_dict[room_id] = live_status
-                log.info(f"【虎牙-查询直播状态-{self.name}】【{username}】初始化")
-                return
-
-            if self.living_status_dict.get(room_id, None) != live_status:
-                self.living_status_dict[room_id] = live_status
-
-                if live_status is True:
-                    room_name = game_live_info.get('roomName', '')
-                    screenshot = game_live_info.get('screenshot', '').split('?')[0]
-                    log.info(f"【虎牙-查询直播状态-{self.name}】【{username}】开播了，准备推送：{room_name}")
-                    self.push_for_huya_live(username=username, room_title=room_name, jump_url=query_url, room_cover_url=screenshot, avatar_url=avatar_url)
-
-    def push_for_huya_live(self, username=None, room_title=None, jump_url=None, room_cover_url=None, avatar_url=None):
-        """
-        虎牙直播提醒推送
-        :param username: 主播名称
-        :param room_title: 直播间标题
-        :param jump_url: 跳转地址
-        :param room_cover_url: 直播间封面
-        :param avatar_url: 头像url
-        """
-        title = f"【虎牙】【{username}】开播了"
-        extend_data = {
-            'avatar_url': avatar_url,
-        }
-        super().push(title, room_title, jump_url, room_cover_url, extend_data=extend_data)
+            screenshot = info.get("screenshot")
+            screenshot = screenshot.split("?")[0] if isinstance(screenshot, str) else None
+            self.handle_live_status(room_id, live, "虎牙", info.get("nick"), query_url,
+                                    info.get("roomName"), screenshot, info.get("avatar180"))
