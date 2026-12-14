@@ -22,11 +22,10 @@ class QueryBilibili(QueryTask):
         if not self.enable:
             return
         try:
-            self.init_buvid3()
-            current_time = time.strftime("%H:%M", time.localtime(time.time()))
-            if self.begin_time <= current_time <= self.end_time:
+            if self.begin_query():
                 my_proxy.current_proxy_ip = my_proxy.get_proxy(proxy_check_url="http://api.bilibili.com/x/space/acc/info")
                 if self.enable_dynamic_check:
+                    self.init_buvid3()
                     for uid in self.uid_list:
                         self.query_dynamic_v2(uid)
                         time.sleep(1)
@@ -320,37 +319,19 @@ class QueryBilibili(QueryTask):
                 log.error(f"【B站-查询直播状态-{self.name}】请求返回数据code错误：{result['code']}")
             else:
                 live_status_list = result["data"]
-                if len(live_status_list) == 0:
+                if not isinstance(live_status_list, dict):
                     return
-                for uid, item_info in live_status_list.items():
-                    try:
-                        uname = item_info["uname"]
-                        live_status = item_info["live_status"]
-                    except (KeyError, TypeError):
-                        log.error(f"【B站-查询直播状态-{self.name}】【{uid}】获取不到live_status")
+                for uid, item in live_status_list.items():
+                    if not isinstance(item, dict):
                         continue
-
-                    avatar_url = None
-                    try:
-                        avatar_url = item_info["face"]
-                    except Exception:
-                        log.error(f"【B站-查询动态状态-{self.name}】头像获取发生错误，uid：{uid}")
-
-                    if self.living_status_dict.get(uid, None) is None:
-                        self.living_status_dict[uid] = live_status
-                        log.info(f"【B站-查询直播状态-{self.name}】【{uname}】初始化")
+                    status = item.get("live_status")
+                    if type(status) is not int or status not in (0, 1, 2):
                         continue
-
-                    if self.living_status_dict.get(uid, None) != live_status:
-                        self.living_status_dict[uid] = live_status
-
-                        room_id = item_info["room_id"]
-                        room_title = item_info["title"]
-                        room_cover_url = item_info["cover_from_user"]
-
-                        if live_status == 1:
-                            log.info(f"【B站-查询直播状态-{self.name}】【{uname}】开播了，准备推送：{room_title}")
-                            self.push_for_bili_live(uname, room_id, room_title, room_cover_url, avatar_url=avatar_url)
+                    # 轮播（2）与未开播（0）均不是真人直播。
+                    room_id = item.get("room_id")
+                    url = f"https://live.bilibili.com/{room_id}" if room_id else None
+                    self.handle_live_status(uid, status == 1, "B站", item.get("uname"), url,
+                                            item.get("title"), item.get("cover_from_user"), item.get("face"))
 
     @staticmethod
     def get_headers(uid):
@@ -393,19 +374,3 @@ class QueryBilibili(QueryTask):
             'avatar_url': avatar_url,
         }
         super().push(title, content, dynamic_url, pic_url, extend_data=extend_data)
-
-    def push_for_bili_live(self, uname=None, room_id=None, room_title=None, room_cover_url=None, avatar_url=None):
-        """
-        B站直播提醒推送
-        :param uname: up主名字
-        :param room_id: 直播间id
-        :param room_title: 直播间标题
-        :param room_cover_url: 直播间封面
-        :param avatar_url: 头像url
-        """
-        title = f"【B站】【{uname}】开播了"
-        live_url = f"https://live.bilibili.com/{room_id}"
-        extend_data = {
-            'avatar_url': avatar_url,
-        }
-        super().push(title, room_title, live_url, room_cover_url, extend_data=extend_data)

@@ -1,8 +1,38 @@
 from abc import ABC, abstractmethod
 from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import push_channel
 from common.logger import log
+
+
+BEIJING = timezone(timedelta(hours=8))
+
+
+@dataclass
+class LiveState:
+    live: bool
+    username: Optional[str]
+    url: Optional[str]
+    last_poll: int
+    started: Optional[datetime] = None
+    offline_since: Optional[datetime] = None
+
+
+def live_end_message(started, ended):
+    if started is None or started > ended:
+        return f"下播时间：{ended:%m-%d %H:%M}（北京时间）"
+
+    hours, minutes = divmod(int((ended - started).total_seconds() // 60), 60)
+    if hours:
+        duration = f"约 {hours} 小时" + (f" {minutes} 分钟" if minutes else "")
+    else:
+        duration = f"约 {minutes} 分钟" if minutes else "不足 1 分钟"
+    return (f"开播时间：{started:%m-%d %H:%M}（北京时间）\n"
+            f"下播时间：{ended:%m-%d %H:%M}（北京时间）\n"
+            f"直播时长：{duration}")
 
 
 class QueryTask(ABC):
@@ -16,14 +46,66 @@ class QueryTask(ABC):
         self.target_push_name_list = config.get("target_push_name_list", [])
         self.enable_dynamic_check = config.get("enable_dynamic_check", False)
         self.enable_living_check = config.get("enable_living_check", False)
+        self.enable_live_end_notify = config.get("enable_live_end_notify", False)
 
         self.len_of_deque = 100
         self.dynamic_dict = {}
-        self.living_status_dict = {}
+        self._live_states = {}
+        self._poll = 0
+        self._window_date = None
 
     @abstractmethod
     def query(self):
         raise NotImplementedError("Subclasses must implement the query method")
+
+    def begin_query(self):
+        """按本机时间检查任务窗口。每轮只计一次，失败或缺失的结果会打断下播确认。"""
+        now = datetime.now()
+        if not self.begin_time <= now.strftime("%H:%M") <= self.end_time:
+            return False
+        self._poll += 1
+        if self.enable_live_end_notify and (self.begin_time, self.end_time) != ("00:00", "23:59"):
+            if self._window_date != now.date():
+                # 停查期间可能已经下播，不补发。保留未开播记录以继续检测开播。
+                self._live_states = {k: v for k, v in self._live_states.items() if not v.live}
+                self._window_date = now.date()
+        return True
+
+    def handle_live_status(self, key, live, platform, username, url, title=None, cover=None, avatar=None):
+        """每个主播每轮只传入一次可信状态。未知结果跳过，不当作未开播。"""
+        state = self._live_states.get(key)
+        if state is None:
+            self._live_states[key] = LiveState(live, username, url, self._poll)
+            log.info(f"【{platform}-查询直播状态-{self.name}】【{username or key}】初始化")
+            return
+        if state.last_poll == self._poll:
+            return
+        if state.last_poll + 1 != self._poll:
+            state.offline_since = None
+        state.last_poll = self._poll
+        state.username = username or state.username
+        state.url = url or state.url
+        if state.live == live:
+            state.offline_since = None
+            return
+
+        name = f"【{platform}】【{state.username or key}】"
+        now = datetime.now(BEIJING)
+        if live:
+            state.live = True
+            state.started = now
+            log.info(f"{name}开播了，准备推送：{title}")
+            self.push(f"{name}开播了", title or "", state.url, cover, extend_data={'avatar_url': avatar})
+        elif not self.enable_live_end_notify:
+            state.live = False
+        elif state.offline_since is None:
+            state.offline_since = now
+        else:
+            content = live_end_message(state.started, state.offline_since)
+            state.live = False
+            state.started = state.offline_since = None
+            log.info(f"{name}下播了，准备推送")
+            self.push(f"{name}下播了", content, state.url, extend_data={'avatar_url': avatar})
 
     def handle_for_result_null(self, null_id="-1", dict_key=None, module_name="未指定", user_name=None):
         """
