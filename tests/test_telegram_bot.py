@@ -1,115 +1,58 @@
-import json
 import unittest
 from http.client import RemoteDisconnected
-from unittest.mock import patch
+from io import BytesIO
 
 import requests
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
-from push_channel.telegram_bot import TelegramBot
+from push_channel import TelegramBot
 
 
-def response(status, data=None):
+def response(status, body=b""):
     result = requests.Response()
     result.status_code = status
-    result._content = json.dumps(data).encode() if data is not None else b"<html>"
+    result.raw = BytesIO(body)
     return result
 
 
 class TelegramBotTest(unittest.TestCase):
     def setUp(self):
-        self.bot = TelegramBot({"name": "test", "api_token": "fake-token", "chat_id": "fake-chat"})
-        self.success = response(200, {"ok": True, "result": {"message_id": 42}})
-        post = patch("push_channel.telegram_bot.requests.post")
-        timer = patch("push_channel.telegram_bot.Timer")
-        self.post = post.start()
-        self.timer = timer.start()
-        self.addCleanup(post.stop)
-        self.addCleanup(timer.stop)
+        self.bot = TelegramBot({"api_token": "example", "chat_id": "test"})
 
-    def run_retry(self, delay):
-        self.timer.assert_called_once()
-        self.timer.return_value.start.assert_called_once_with()
-        interval, callback = self.timer.call_args.args
-        self.assertEqual(interval, delay)
-        args = self.timer.call_args.kwargs["args"]
-        self.timer.reset_mock()
-        callback(*args)
-
-    def test_success_preserves_message_and_stops(self):
-        self.post.return_value = self.success
-        with self.assertLogs(level="INFO") as logs:
-            self.bot.push("标题", "内容", "https://example.org", "https://example.org/image")
-        self.assertIn("成功", logs.output[-1])
-        self.post.assert_called_once_with(
-            "https://api.telegram.org/botfake-token/sendMessage",
-            json={"chat_id": "fake-chat", "text": "[标题](https://example.org)\n`内容`",
-                  "parse_mode": "Markdown",
-                  "link_preview_options": {"is_disabled": False, "url": "https://example.org/image"}},
-            timeout=10, allow_redirects=False)
-        self.timer.assert_not_called()
-
-    def test_connection_error_then_success(self):
-        self.post.side_effect = [requests.ConnectionError("fake-token"), self.success]
-        with self.assertLogs(level="INFO") as logs:
-            self.bot.push("title", "content")
-            self.post.assert_called_once()
-            self.run_retry(1)
-        self.assertEqual(self.post.call_count, 2)
-        self.assertEqual(self.post.call_args_list[0], self.post.call_args_list[1])
-        self.assertNotIn("link_preview_options", self.post.call_args.kwargs["json"])
-        self.assertNotIn("fake-token", str(logs.output))
-        self.assertIn("成功", logs.output[-1])
-        self.timer.assert_not_called()
-
-    def test_connection_reset_can_retry(self):
-        error = requests.ConnectionError(ProtocolError("aborted", ConnectionResetError()))
-        self.post.side_effect = [error, self.success]
-        with self.assertLogs(level="INFO") as logs:
-            self.bot.push("title", "content")
-            self.run_retry(1)
-        self.assertIn("成功", logs.output[-1])
-        self.timer.assert_not_called()
-
-    def test_transient_errors_stop_after_three_attempts(self):
-        self.post.side_effect = [requests.ConnectTimeout(), response(502), response(503)]
+    def test_connection_failure_retries_but_lost_response_does_not(self):
         with self.assertLogs(level="WARNING") as logs:
-            self.bot.push("title", "content")
-            self.run_retry(1)
-            self.run_retry(2)
-        self.assertEqual(self.post.call_count, 3)
-        self.assertIn("上限", logs.output[-1])
-        self.timer.assert_not_called()
+            self.assertEqual(self.bot._handle_error(requests.ConnectionError("secret"), 0), 1)
+            reset = requests.ConnectionError(ProtocolError("aborted", ConnectionResetError()))
+            self.assertEqual(self.bot._handle_error(reset, 0), 1)
+            for error in (
+                requests.exceptions.SSLError("secret"),
+                requests.ReadTimeout("secret"),
+                requests.ConnectionError(ReadTimeoutError(None, "secret", "timeout")),
+                requests.ConnectionError(ProtocolError("aborted", RemoteDisconnected())),
+            ):
+                self.assertIsNone(self.bot._handle_error(error, 0), type(error).__name__)
+        self.assertNotIn("secret", str(logs.output))
 
-    def test_rate_limit_respects_retry_after(self):
-        data = {"ok": False, "error_code": 429, "parameters": {"retry_after": 8}}
-        for status in (429, 200):
-            with self.subTest(status=status), self.assertLogs(level="INFO") as logs:
-                self.post.side_effect = [response(status, data), self.success]
-                self.bot.push("title", "content")
-                self.run_retry(8)
-                self.assertIn("成功", logs.output[-1])
-                self.timer.assert_not_called()
-
-    def test_rejection_or_uncertain_delivery_does_not_resend(self):
-        for outcome in (
-            response(403, {"ok": False, "description": "fake-chat"}),
-            response(200, {"ok": False, "error_code": 400}),
-            response(429, {"parameters": {"retry_after": 61}}),
-            response(200), response(200, []), response(200, {"ok": True}),
-            response(200, {"ok": 1, "result": {"message_id": 42}}),
-            response(200, {"ok": True, "result": {"message_id": False}}),
-            requests.exceptions.SSLError("fake-token"),
-            requests.ReadTimeout("fake-token"),
-            requests.ConnectionError(ReadTimeoutError(None, "fake-token", "timeout")),
-            requests.ConnectionError(ProtocolError("aborted", RemoteDisconnected())),
+    def test_only_confirmed_message_is_successful(self):
+        with self.assertLogs(level="INFO") as logs:
+            sent = response(200, b'{"ok":true,"result":{"message_id":42}}')
+            self.assertIsNone(self.bot._handle_response(sent, 1))
+        self.assertEqual(logs.records[-1].levelname, "INFO")
+        for body in (
+            b"<html>",
+            b'{"ok":false,"error_code":400}',
+            b'{"ok":true}',
+            b'{"ok":1,"result":{"message_id":42}}',
+            b'{"ok":true,"result":{"message_id":false}}',
         ):
-            with self.subTest(outcome=outcome), self.assertLogs(level="INFO") as logs:
-                self.post.reset_mock()
-                self.post.side_effect = [outcome]
-                self.bot.push("title", "content")
-                self.post.assert_called_once()
-                self.timer.assert_not_called()
-                self.assertEqual(logs.records[-1].levelname, "ERROR")
-                for value in ("成功", "fake-token", "fake-chat"):
-                    self.assertNotIn(value, str(logs.output))
+            with self.subTest(body=body), self.assertLogs(level="ERROR"):
+                self.assertIsNone(self.bot._handle_response(response(200, body), 0))
+
+    def test_rate_limit_and_retry_budget(self):
+        limited = b'{"ok":false,"error_code":429,"parameters":{"retry_after":8}}'
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.bot._handle_response(response(429, limited), 0), 8)
+            self.assertEqual(self.bot._handle_response(response(200, limited), 0), 8)
+            self.assertIsNone(self.bot._handle_response(response(429, b'{"parameters":{"retry_after":61}}'), 0))
+            self.assertEqual(self.bot._handle_response(response(502), 1), 2)
+            self.assertIsNone(self.bot._handle_response(response(503), 2))

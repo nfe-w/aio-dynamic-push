@@ -36,10 +36,21 @@ class TelegramBot(PushChannel):
         # URL 含有令牌，不记录请求地址、异常详情或响应正文。
         try:
             response = requests.post(url, json=body, timeout=10, allow_redirects=False)
-        except requests.exceptions.SSLError:
+        except requests.RequestException as exc:
+            delay = self._handle_error(exc, attempt)
+        else:
+            delay = self._handle_response(response, attempt)
+
+        if delay is not None:
+            # 查询任务在主线程串行运行，等待和重发均放在后台。
+            timer = Timer(delay, self._send, args=(body, attempt + 1))
+            timer.daemon = True
+            timer.start()
+
+    def _handle_error(self, exc, attempt):
+        if isinstance(exc, requests.exceptions.SSLError):
             log.error(f"【推送_{self.name}】失败，TLS 错误")
-            return
-        except requests.ConnectionError as exc:
+        elif isinstance(exc, requests.ConnectionError):
             # Requests 也会将等待响应时的断开和读取响应体超时包装为连接错误。
             cause = exc.args[0] if exc.args else None
             if isinstance(cause, ProtocolError) and cause.args:
@@ -47,12 +58,11 @@ class TelegramBot(PushChannel):
             if isinstance(cause, (ReadTimeoutError, RemoteDisconnected)):
                 log.error(f"【推送_{self.name}】响应中断或读取超时，无法确认发送结果")
                 return
-            self._retry(body, attempt, "连接失败")
-            return
-        except requests.RequestException as exc:
+            return self._retry_delay(attempt, "连接失败")
+        else:
             log.error(f"【推送_{self.name}】无法确认发送结果，{type(exc).__name__}")
-            return
 
+    def _handle_response(self, response, attempt):
         try:
             data = response.json()
         except ValueError:
@@ -74,11 +84,10 @@ class TelegramBot(PushChannel):
         if code == 429 or 500 <= code < 600:
             parameters = data.get("parameters")
             retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
-            self._retry(body, attempt, f"错误码 {code}", retry_after)
-        else:
-            log.error(f"【推送_{self.name}】失败，错误码 {code}")
+            return self._retry_delay(attempt, f"错误码 {code}", retry_after)
+        log.error(f"【推送_{self.name}】失败，错误码 {code}")
 
-    def _retry(self, body, attempt, reason, retry_after=None):
+    def _retry_delay(self, attempt, reason, retry_after=None):
         if attempt >= len(self._retry_delays):
             log.error(f"【推送_{self.name}】{reason}，已达重试上限")
             return
@@ -88,8 +97,5 @@ class TelegramBot(PushChannel):
                 log.error(f"【推送_{self.name}】{reason}，等待时间超过 60 秒，停止重试")
                 return
             delay = max(delay, retry_after)
-        # 查询任务在主线程串行运行，等待和重发均放在后台。
         log.warning(f"【推送_{self.name}】{reason}，{delay} 秒后重试")
-        timer = Timer(delay, self._send, args=(body, attempt + 1))
-        timer.daemon = True
-        timer.start()
+        return delay
